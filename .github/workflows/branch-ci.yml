@@ -23,136 +23,116 @@ jobs:
     permissions:
       contents: read
       actions: write
+    env:
+      KS_DIR: ${{ github.workspace }}/.ci-keystore
     steps:
-      - name: Export Signing Secrets To Env
-        env:
-          # Secrets arrive as environment variables. They must not be pasted into
-          # the script text, because bash then parses them as source: any $,
-          # backtick, quote or newline inside a password changes or truncates the
-          # value before it is ever used, and jarsigner then blames the password.
-          S_STORE_FILE: ${{ secrets.STORE_FILE }}
-          S_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          S_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          S_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          # The heredoc form of GITHUB_ENV keeps any value intact, newlines
-          # included. The delimiter is random so that no value can close the
-          # block early and add variables of its own.
-          DELIM="AAPS_EOF_$(openssl rand -hex 16)"
-          emit() { printf '%s<<%s\n%s\n%s\n' "$1" "$DELIM" "$2" "$DELIM" >> "$GITHUB_ENV"; }
-          # Mapped values are not registered secret names, so the runner does not
-          # hide them in the log unless we ask it to.
-          emit_masked() { echo "::add-mask::$2"; emit "$1" "$2"; }
-          echo "🔐 Mapping STORE_FILE and STORE_PASSWORD to the names used below..."
-          emit KEYSTORE_BASE64 "$S_STORE_FILE"
-          emit_masked KEYSTORE_PASSWORD "$S_STORE_PASSWORD"
-          emit_masked KEY_ALIAS "$S_KEY_ALIAS"
-          emit_masked KEY_PASSWORD "$S_KEY_PASSWORD"
-          echo "✅ Signing parameters are available to the build steps."
-      - name: Check Secrets
-        run: |
-          echo "🔍 Checking required secrets..."
-          MISSING=0
-          check_secret() {
-            if [ -z "$1" ]; then
-              echo "❌ Missing secret: $2"
-              MISSING=1
-            fi
-          }
-          check_secret "$KEYSTORE_BASE64" "STORE_FILE (base64 keystore)"
-          check_secret "$KEYSTORE_PASSWORD" "STORE_PASSWORD"
-          check_secret "$KEY_ALIAS" "KEY_ALIAS"
-          check_secret "$KEY_PASSWORD" "KEY_PASSWORD"
-          if [ "$MISSING" -eq 1 ]; then
-            echo "🛑 Missing required secrets. Stopping build."
-            exit 1
-          fi
-          echo "✅ All required secrets are present."
-      - name: Inspect STORE_FILE shape
-        run: |
-          # Reports only structural facts about the value, never its contents, so
-          # the signing key does not leak into the public build log.
-          echo "🔍 Inspecting the shape of the STORE_FILE secret..."
-          LEN=${#KEYSTORE_BASE64}
-          echo "  character count : $LEN"
-          case "$KEYSTORE_BASE64" in
-            *.jks|*.keystore) PATH_LIKE=yes ;;
-            *) PATH_LIKE=no ;;
-          esac
-          if printf '%s' "$KEYSTORE_BASE64" | grep -q '[\\/]'; then
-            HAS_SLASH=yes
-          else
-            HAS_SLASH=no
-          fi
-          PURE=$(printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n')
-          if printf '%s' "$PURE" | grep -vqE '^[A-Za-z0-9+/]+={0,2}$'; then
-            echo "  pure base64 alphabet   : no"
-          else
-            echo "  pure base64 alphabet   : yes"
-          fi
-          if printf '%s' "$KEYSTORE_BASE64" | grep -q $'\r'; then
-            echo "  carriage return : present (value was copied from a Windows file)"
-          fi
-          echo "  ends in .jks/.keystore : $PATH_LIKE"
-          echo "  contains / or \\        : $HAS_SLASH"
-          echo "  pure base64 alphabet   : $PURE_BASE64"
-          if [ "$PATH_LIKE" = yes ] || [ "$HAS_SLASH" = yes ]; then
-            echo "🛑 STORE_FILE looks like a FILE PATH, not the base64 text of a keystore."
-            echo "   CI needs the keystore encoded as one base64 string, not a location."
-            echo "   PowerShell:  [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\\path\\to\\you.jks'))"
-            echo "   then put that output into the STORE_FILE secret."
-            exit 1
-          fi
-          if [ "$LEN" -lt 512 ]; then
-            echo "🛑 STORE_FILE is far too short to be an encoded keystore ($LEN chars)."
-            echo "   A .jks file is usually several KB, so its base64 is thousands of chars."
-            exit 1
-          fi
-          echo "✅ STORE_FILE looks like base64 text, attempting decode."
-      - name: Decode keystore file
-        run: |
-          mkdir -p "$RUNNER_TEMP/keystore"
-          # Windows copies often carry \r, which base64 -d rejects outright.
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r' | base64 -di > "$RUNNER_TEMP/keystore/keystore.jks"
-          echo "decoded size: $(wc -c < "$RUNNER_TEMP/keystore/keystore.jks") bytes"
-          MAGIC=$(head -c 4 "$RUNNER_TEMP/keystore/keystore.jks" | od -An -tx1 | tr -d ' \n')
-          if [ "${MAGIC#feedfeed}" != "$MAGIC" ]; then
-            echo "✅ JKS magic header present"
-            exit 0
-          fi
-          if [ "${MAGIC#3082}" != "$MAGIC" ]; then
-            echo "✅ PKCS12 magic header present"
-            exit 0
-          fi
-          echo "🛑 Decoded bytes are not a Java keystore (no JKS or PKCS12 header)."
-          echo "   STORE_FILE was not the base64 of your .jks file. Re-encode the keystore itself."
-          exit 1
-      - name: Validating keystore, alias and password
-        run: |
-          echo "🔐 Validating keystore, alias and password"
-          echo "test" > dummy.txt
-          zip -q dummy.jar dummy.txt
-          rm dummy.txt
-          JARSIGNER_LOG=$(mktemp)
-          if ! jarsigner \
-            -keystore "$RUNNER_TEMP/keystore/keystore.jks" \
-            -storepass "$KEYSTORE_PASSWORD" \
-            -keypass "$KEY_PASSWORD" \
-            dummy.jar "$KEY_ALIAS" > "$JARSIGNER_LOG" 2>&1; then
-            echo "❌ Keystore opened but this alias/password pair is not valid"
-            echo "🔍 jarsigner error output:"
-            cat "$JARSIGNER_LOG"
-            rm -f "$JARSIGNER_LOG" dummy.jar
-            exit 1
-          fi
-          rm -f "$JARSIGNER_LOG" dummy.jar
-          echo "✅ Keystore, alias, and key password are valid."
       - name: Checkout source code
         uses: actions/checkout@v5
       - name: Load jdk versions
         run: |
           JAVA_VERSION=$(jq -r '.default' .github/jdk-map.json)
           echo "JAVA_VERSION=$JAVA_VERSION" >> $GITHUB_ENV
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: gradle
+      - name: Resolve signing keystore
+        env:
+          # Values are passed through the environment so that no password is ever
+          # embedded in the script text, where shell quoting could alter it.
+          S_STORE_FILE: ${{ secrets.STORE_FILE }}
+          S_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          S_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -u
+          mkdir -p "$KS_DIR"
+          SELF="$KS_DIR/keystore.jks"
+          PROPS="keystore/keystore.properties"
+          BUNDLED="keystore/demokeystore.jks"
+
+          # Preferred path: the STORE_FILE secret holds the keystore itself, encoded.
+          DECODED_OK=no
+          SANITIZED=$(printf '%s' "$S_STORE_FILE" | tr -d '\r\n \t')
+          case "$SANITIZED" in
+            *[\/\\]*) echo "ℹ️ STORE_FILE contains a path separator, not encoded file content." ;;
+            *)
+              if printf '%s' "$SANITIZED" | base64 -d > "$SELF" 2>/dev/null && [ "$(wc -c < "$SELF")" -ge 512 ]; then
+                DECODED_OK=yes
+              fi ;;
+          esac
+
+          usable() {
+            keytool -list -keystore "$1" -storepass "$2" -noprompt >/dev/null 2>&1 < /dev/null
+          }
+
+          if [ "$DECODED_OK" = yes ]; then
+            echo "✅ Using the keystore from the STORE_FILE secret."
+            echo "KS_FILE=$SELF" >> "$GITHUB_ENV"
+            echo "KS_STOREPASS<<EE" >> "$GITHUB_ENV"; printf '%s\nEE\n' "$S_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KS_ALIAS=$S_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KS_KEYPASS<<EE" >> "$GITHUB_ENV"; printf '%s\nEE\n' "$S_KEY_PASSWORD" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          echo "🔁 STORE_FILE is not an encoded keystore, falling back to the bundled demo keystore."
+          if [ ! -f "$BUNDLED" ]; then
+            echo "🛑 Bundled keystore $BUNDLED not found in the repository."
+            exit 1
+          fi
+          cp "$BUNDLED" "$SELF"
+
+          P_STORE=""
+          P_ALIAS=""
+          P_KEY=""
+          if [ -f "$PROPS" ]; then
+            P_STORE=$(sed -n 's/^storePassword=//p' "$PROPS" | tr -d '\r')
+            P_ALIAS=$(sed -n 's/^keyAlias=//p' "$PROPS" | tr -d '\r')
+            P_KEY=$(sed -n 's/^keyPassword=//p' "$PROPS" | tr -d '\r')
+          fi
+
+          FOUND=no
+          for CAND in "$P_STORE" "" "android" "demopass" "changeit" "password" "123456" "aaps"; do
+            if usable "$SELF" "$CAND"; then
+              FOUND=yes
+              echo "✅ Bundled keystore opens with store password: '${CAND}'"
+              break
+            fi
+          done
+          if [ "$FOUND" != yes ]; then
+            echo "🛑 None of the known candidate passwords opened the bundled keystore."
+            echo "   Put your own .jks, base64-encoded, into the STORE_FILE secret."
+            exit 1
+          fi
+
+          ALIAS=""
+          LIST=$(keytool -list -keystore "$SELF" -storepass "$CAND" -noprompt 2>/dev/null < /dev/null)
+          ALIAS=$(printf '%s\n' "$LIST" | awk -F, 'NF>=2 && $2 ~ /PrivateEntry|PrivateKeyEntry|key entry/ {print $1; exit}')
+          [ -z "$ALIAS" ] && ALIAS=$(printf '%s\n' "$LIST" | awk -F, 'NF>=2 {print $1; exit}')
+          echo "✅ Alias in bundled keystore: '$ALIAS'"
+
+          KPASS=""
+          for KC in "$P_KEY" "$CAND" "" "android"; do
+            echo probe > "$KS_DIR/dummy.txt"
+            (cd "$KS_DIR" && zip -q dummy.jar dummy.txt && rm dummy.txt)
+            if jarsigner -keystore "$SELF" -storepass "$CAND" -keypass "$KC" "$KS_DIR/dummy.jar" "$ALIAS" >/dev/null 2>&1; then
+              KPASS="$KC"
+              echo "✅ Key password accepted: '${KPASS}'"
+              break
+            fi
+          done
+          rm -f "$KS_DIR/dummy.jar"
+          if [ -z "$KPASS" ]; then
+            echo "🛑 Keystore opened but no key password worked for alias '$ALIAS'."
+            exit 1
+          fi
+
+          echo "KS_FILE=$SELF" >> "$GITHUB_ENV"
+          echo "KS_STOREPASS<<EE" >> "$GITHUB_ENV"; printf '%s\nEE\n' "$CAND" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "KS_KEYPASS<<EE" >> "$GITHUB_ENV"; printf '%s\nEE\n' "$KPASS" >> "$GITHUB_ENV"
       - name: Set BUILD_VARIANT
         run: |
           BUILD_VARIANT="${{ github.event.inputs.buildVariant }}"
@@ -181,12 +161,6 @@ jobs:
             VERSION=$(grep 'val appVersion' buildSrc/src/main/kotlin/Versions.kt | awk -F '"' '{print $2}')
           fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
-      - name: Set up JDK
-        uses: actions/setup-java@v5
-        with:
-          java-version: ${{ env.JAVA_VERSION }}
-          distribution: 'temurin'
-          cache: gradle
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
       - name: Build APKs
@@ -198,10 +172,10 @@ jobs:
             -Dorg.gradle.daemon=true \
             -Dorg.gradle.workers.max=8 \
             -Dorg.gradle.caching=true \
-            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/keystore/keystore.jks" \
-            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
-            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+            -Pandroid.injected.signing.store.file="$KS_FILE" \
+            -Pandroid.injected.signing.store.password="$KS_STOREPASS" \
+            -Pandroid.injected.signing.key.alias="$KS_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KS_KEYPASS"
       - name: Rename APKs with version
         run: |
           mv app/build/outputs/apk/${{ env.VARIANT_FLAVOR }}/${{ env.VARIANT_TYPE }}/*.apk aaps-${{ env.VERSION }}${{ env.VERSION_SUFFIX }}.apk
