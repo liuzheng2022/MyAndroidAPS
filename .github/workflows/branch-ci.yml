@@ -59,7 +59,6 @@ jobs:
               MISSING=1
             fi
           }
-          # KEYSTORE_* are the values mapped from STORE_FILE / STORE_PASSWORD above.
           check_secret "$KEYSTORE_BASE64" "STORE_FILE (base64 keystore)"
           check_secret "$KEYSTORE_PASSWORD" "STORE_PASSWORD"
           check_secret "$KEY_ALIAS" "KEY_ALIAS"
@@ -69,14 +68,68 @@ jobs:
             exit 1
           fi
           echo "✅ All required secrets are present."
+      - name: Inspect STORE_FILE shape
+        run: |
+          # Reports only structural facts about the value, never its contents, so
+          # the signing key does not leak into the public build log.
+          echo "🔍 Inspecting the shape of the STORE_FILE secret..."
+          LEN=${#KEYSTORE_BASE64}
+          echo "  character count : $LEN"
+          case "$KEYSTORE_BASE64" in
+            *.jks|*.keystore) PATH_LIKE=yes ;;
+            *) PATH_LIKE=no ;;
+          esac
+          if printf '%s' "$KEYSTORE_BASE64" | grep -q '[\\/]'; then
+            HAS_SLASH=yes
+          else
+            HAS_SLASH=no
+          fi
+          PURE=$(printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n')
+          if printf '%s' "$PURE" | grep -vqE '^[A-Za-z0-9+/]+={0,2}$'; then
+            echo "  pure base64 alphabet   : no"
+          else
+            echo "  pure base64 alphabet   : yes"
+          fi
+          if printf '%s' "$KEYSTORE_BASE64" | grep -q $'\r'; then
+            echo "  carriage return : present (value was copied from a Windows file)"
+          fi
+          echo "  ends in .jks/.keystore : $PATH_LIKE"
+          echo "  contains / or \\        : $HAS_SLASH"
+          echo "  pure base64 alphabet   : $PURE_BASE64"
+          if [ "$PATH_LIKE" = yes ] || [ "$HAS_SLASH" = yes ]; then
+            echo "🛑 STORE_FILE looks like a FILE PATH, not the base64 text of a keystore."
+            echo "   CI needs the keystore encoded as one base64 string, not a location."
+            echo "   PowerShell:  [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\\path\\to\\you.jks'))"
+            echo "   then put that output into the STORE_FILE secret."
+            exit 1
+          fi
+          if [ "$LEN" -lt 512 ]; then
+            echo "🛑 STORE_FILE is far too short to be an encoded keystore ($LEN chars)."
+            echo "   A .jks file is usually several KB, so its base64 is thousands of chars."
+            exit 1
+          fi
+          echo "✅ STORE_FILE looks like base64 text, attempting decode."
       - name: Decode keystore file
         run: |
           mkdir -p "$RUNNER_TEMP/keystore"
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore/keystore.jks"
+          # Windows copies often carry \r, which base64 -d rejects outright.
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r' | base64 -di > "$RUNNER_TEMP/keystore/keystore.jks"
+          echo "decoded size: $(wc -c < "$RUNNER_TEMP/keystore/keystore.jks") bytes"
+          MAGIC=$(head -c 4 "$RUNNER_TEMP/keystore/keystore.jks" | od -An -tx1 | tr -d ' \n')
+          if [ "${MAGIC#feedfeed}" != "$MAGIC" ]; then
+            echo "✅ JKS magic header present"
+            exit 0
+          fi
+          if [ "${MAGIC#3082}" != "$MAGIC" ]; then
+            echo "✅ PKCS12 magic header present"
+            exit 0
+          fi
+          echo "🛑 Decoded bytes are not a Java keystore (no JKS or PKCS12 header)."
+          echo "   STORE_FILE was not the base64 of your .jks file. Re-encode the keystore itself."
+          exit 1
       - name: Validating keystore, alias and password
         run: |
           echo "🔐 Validating keystore, alias and password"
-          # Create a dummy JAR file (quick method using zip)
           echo "test" > dummy.txt
           zip -q dummy.jar dummy.txt
           rm dummy.txt
@@ -86,7 +139,7 @@ jobs:
             -storepass "$KEYSTORE_PASSWORD" \
             -keypass "$KEY_PASSWORD" \
             dummy.jar "$KEY_ALIAS" > "$JARSIGNER_LOG" 2>&1; then
-            echo "❌ Either STORE_FILE, STORE_PASSWORD, KEY_ALIAS or KEY_PASSWORD is incorrect"
+            echo "❌ Keystore opened but this alias/password pair is not valid"
             echo "🔍 jarsigner error output:"
             cat "$JARSIGNER_LOG"
             rm -f "$JARSIGNER_LOG" dummy.jar
